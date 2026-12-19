@@ -198,6 +198,10 @@ class BaseProgram(Job):
                     self.notify_failure(additional_info="Exceeded max retries.")
                     break
 
+            elif status == "STARTING":
+                # Launched recently and still coming up: neither healthy nor a reason to restart.
+                self.job_logger.info(f"Program '{self.name}' is still starting.")
+
             elif status == "MAINTENANCE":
                 self.job_logger.debug(f"Program '{self.name}' is in maintenance window.")
                 current_status = self.read_status() or {}
