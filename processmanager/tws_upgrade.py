@@ -3,21 +3,21 @@ Upgrade, restart, roll back or check the IBC-run TWS on this host, without the G
 
     cd ~/projects/processmanager
     ~/miniconda3/bin/python -m processmanager.tws_upgrade check
-    ~/miniconda3/bin/python -m processmanager.tws_upgrade upgrade [--installer PATH] [--fresh-settings]
+    ~/miniconda3/bin/python -m processmanager.tws_upgrade upgrade [--channel stable|latest] [--installer PATH] [--java JAVA_HOME]
     ~/miniconda3/bin/python -m processmanager.tws_upgrade restart [--fresh-settings]
     ~/miniconda3/bin/python -m processmanager.tws_upgrade rollback MAJOR
 
 upgrade:
-  1. downloads IB's latest standalone installer (or uses --installer) and installs it to
-     ~/tws-<major>, linked as ~/Jts/<major>; points IBC at the bundled JRE (pref_jre.cfg) and carries
-     the "### keep on update" vmoptions over from the current install;
-  2. pauses the processmanager TWS keep-alive, backs up the TWS settings folders, stops TWS and sets
-     TWS_MAJOR_VRSN in /opt/ibc/twsstart.sh (backup twsstart.sh.bak-<old major>);
-  3. launches TWS and waits for IBC to log in and apply config.ini. If it doesn't, the old settings
-     are usually unreadable by the new version (it stops at "We are having trouble loading your
-     settings"); the script moves tws.xml and tws.*.xml aside and launches once more with fresh
-     settings. Nothing is lost: every setting the engine needs comes from config.ini or ENABLEAPI;
-  4. sends ENABLEAPI, checks the API read-only (account summary; no orders) and resumes the keep-alive.
+  1. downloads IB's installer from the stable channel (or --channel latest, or --installer) and
+     installs it to ~/Jts/<major>, IB's standard layout. IBC runs it on the Java of the current install
+     (--java to override; see processmanager.core.ibc on why not the bundled Java 25), and the
+     "### keep on update" vmoptions are carried over;
+  2. pauses the processmanager TWS keep-alive, backs up the TWS settings folders, stops TWS cleanly
+     and sets TWS_MAJOR_VRSN in /opt/ibc/twsstart.sh (backup twsstart.sh.bak-<old major>);
+  3. launches TWS and waits for IBC to log in. The first start of a new version turns the API off
+     once ("API Security Settings Updated"): the script turns it back on with ENABLEAPI;
+  4. stops TWS cleanly, so it writes tws.xml, launches it again, and requires the API to come up with
+     no help. That proves the settings persist. Then it resumes the keep-alive.
 
 When any step fails the keep-alive stays paused, so it doesn't fight a half-finished upgrade, and the
 script prints how to look at the screen (VNC on :1). Refuses to run while the live session could be
@@ -38,8 +38,8 @@ from processmanager.config import config
 from processmanager.core import ibc
 
 INSTALLER_URL = (
-    "https://download2.interactivebrokers.com/installers/tws/latest-standalone/"
-    "tws-latest-standalone-linux-x64.sh"
+    "https://download2.interactivebrokers.com/installers/tws/{channel}-standalone/"
+    "tws-{channel}-standalone-linux-x64.sh"
 )
 HOME = Path.home()
 WORK_ROOT = HOME / "Downloads" / "tws-upgrade"
@@ -48,6 +48,7 @@ LOG_FILE = config.log_dir / "tws" / f"{datetime.now():%Y-%m-%d}.log"
 KEEP_MARKER = "### keep on update"
 REQUIRED_VMOPTIONS = ["-Dsun.awt.nopixfmt=true"]
 LOGIN_TIMEOUT_S = 360
+API_WAIT_S = 20
 STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
@@ -57,9 +58,11 @@ def say(msg):
 
 def fail(msg):
     say(f"FAILED: {msg}")
-    say("The TWS keep-alive is left paused. Look at the screen with VNC: "
-        "`ssh -L 5901:localhost:5901 lightning`, then a VNC client on localhost:5901. "
-        f"IBC log: {ibc.latest_ibc_log()}")
+    status = json.loads(STATUS_FILE.read_text()) if STATUS_FILE.exists() else {}
+    if status.get("disable_restart"):
+        say("The TWS keep-alive is left paused so it doesn't fight a half-finished change.")
+    say("To look at the screen: `ssh -L 5901:localhost:5901 lightning`, then a VNC client on "
+        f"localhost:5901. IBC log: {ibc.latest_ibc_log()}")
     sys.exit(1)
 
 
@@ -70,7 +73,7 @@ def set_keepalive(enabled: bool):
     status = json.loads(STATUS_FILE.read_text()) if STATUS_FILE.exists() else {}
     status["disable_restart"] = not enabled
     if enabled:
-        # pid 0: the keep-alive's stop() then only kills IBC's processes, never a reused pid.
+        # pid 0: the keep-alive's stop() then only acts on IBC's processes, never a reused pid.
         status.update(status="running", pid=0)
     STATUS_FILE.write_text(json.dumps(status))
     say(f"TWS keep-alive {'resumed' if enabled else 'paused'} ({STATUS_FILE})")
@@ -102,35 +105,51 @@ def keep_lines(vmoptions: Path):
     return [l for l in lines[lines.index(KEEP_MARKER) + 1:] if l.strip()]
 
 
-def install(installer: Path | None):
+def run_installer(installer: Path, target: Path, log: Path):
+    with open(log, "w") as f:
+        subprocess.run(["sh", str(installer), "-q", "-dir", str(target)],
+                       stdout=f, stderr=subprocess.STDOUT, check=True)
+
+
+def install(channel: str, installer: Path | None, java: str | None):
+    # Read what the current install uses before anything moves it (a reinstall of the same major).
+    current = ibc.configured_major()
+    java = java or ibc.java_runtime(current)
+    if not java or not Path(java, "bin", "java").exists():
+        fail(f"no Java runtime to run the new TWS on (current install's: {java!r}); pass --java")
+    carried = keep_lines(ibc.JTS_DIR / current / "tws.vmoptions") if current else []
+
     work = WORK_ROOT / STAMP
     work.mkdir(parents=True)
     if installer is None:
-        installer = work / "tws-latest-standalone-linux-x64.sh"
-        say(f"downloading {INSTALLER_URL}")
-        subprocess.run(["curl", "-fsSL", "-o", str(installer), INSTALLER_URL], check=True)
-    staging = HOME / f"tws-staging-{STAMP}"
-    say(f"installing to {staging} (log {work / 'install.log'})")
-    with open(work / "install.log", "w") as log:
-        subprocess.run(["sh", str(installer), "-q", "-dir", str(staging)],
-                       stdout=log, stderr=subprocess.STDOUT, check=True)
+        url = INSTALLER_URL.format(channel=channel)
+        installer = work / Path(url).name
+        say(f"downloading {url}")
+        subprocess.run(["curl", "-fsSL", "-o", str(installer), url], check=True)
 
-    major = read_major(staging)
+    # The install path is baked into the install, so learn the major from a scratch install, then
+    # install again where IBC expects it.
+    scratch = work / "scratch-install"
+    run_installer(installer, scratch, work / "install-scratch.log")
+    major, version = read_major(scratch), read_version(scratch)
+    shutil.rmtree(scratch)
     if not major:
-        fail(f"no jars/twslaunch-<major>.jar in {staging}")
-    say(f"installed {read_version(staging)} (major {major})")
+        fail(f"no jars/twslaunch-<major>.jar in the {installer.name} install")
+    say(f"installer is {version} (major {major})")
 
-    target = HOME / f"tws-{major}"
-    if target.exists():
-        target.rename(HOME / f"tws-{major}.prev-{STAMP}")
-    staging.rename(target)
+    target = ibc.JTS_DIR / major
+    if target.is_symlink():
+        target.unlink()
+    elif target.exists():
+        target.rename(ibc.JTS_DIR / f"{major}.prev-{STAMP}")
+        say(f"moved the existing {target} to {major}.prev-{STAMP}")
+    run_installer(installer, target, work / "install.log")
+    say(f"installed to {target}")
 
-    # IBC looks for Java in .install4j/pref_jre.cfg first; inst_jre.cfg points at the installer's
-    # deleted temp folder, which fails with "Can't find suitable Java installation".
-    (target / ".install4j" / "pref_jre.cfg").write_text(f"{target / 'jre'}\n")
+    # IBC reads .install4j/pref_jre.cfg first; inst_jre.cfg points at the installer's deleted temp dir.
+    (target / ".install4j" / "pref_jre.cfg").write_text(f"{java}\n")
+    say(f"TWS {major} will run on {java} (bundled: {target / 'jre'})")
 
-    current = ibc.configured_major()
-    carried = keep_lines(ibc.JTS_DIR / current / "tws.vmoptions") if current else []
     vmo = target / "tws.vmoptions"
     lines = vmo.read_text().splitlines()
     if KEEP_MARKER not in lines:
@@ -139,14 +158,6 @@ def install(installer: Path | None):
         if opt not in lines:
             lines.append(opt)
     vmo.write_text("\n".join(lines) + "\n")
-
-    link = ibc.JTS_DIR / major
-    if link.is_symlink():
-        link.unlink()
-    elif link.exists():
-        link.rename(ibc.JTS_DIR / f"{major}.prev-{STAMP}")
-    link.symlink_to(target)
-    say(f"{link} -> {target}")
     return major
 
 
@@ -193,56 +204,59 @@ def move_settings_aside():
 # ---------------------------------------------------------------- bring-up
 
 
-def bring_up():
-    """Launch TWS, wait for IBC's login configuration, enable and verify the API. True on success."""
+def wait_login(t0):
+    deadline = time.time() + LOGIN_TIMEOUT_S
+    while not ibc.logged_in_since(t0):
+        lines = ibc.ibc_log_since(t0)
+        if any("IBKR Trader Workstation; event=Opened" in l for l in lines) and time.time() - t0.timestamp() > 60:
+            # The untitled-account dialog before login is "We are having trouble loading your settings".
+            fail("TWS is stuck on a dialog before login, most likely 'trouble loading your settings': "
+                 f"it can't read tws.xml on Java {ibc.java_runtime()}. See processmanager.core.ibc.")
+        if time.time() > deadline:
+            fail(f"no login after {LOGIN_TIMEOUT_S}s")
+        if not ibc.ibc_java_pids() and time.time() - t0.timestamp() > 60:
+            fail("the IBC JVM exited")
+        time.sleep(3)
+    say("IBC logged in and applied config.ini")
+
+
+def wait_api(seconds=API_WAIT_S):
+    for _ in range(seconds):
+        if ibc.api_port_open():
+            return True
+        time.sleep(1)
+    return False
+
+
+def launch():
     t0 = datetime.now()
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     ibc.launch_tws(LOG_FILE)
-    say(f"launched TWS (major {ibc.configured_major()}); waiting up to {LOGIN_TIMEOUT_S}s for login")
-    deadline = time.time() + LOGIN_TIMEOUT_S
-    while not ibc.logged_in_since(t0):
-        if time.time() > deadline:
-            titles = []
-            for line in ibc.ibc_log_since(t0):
-                m = re.search(r"detected (?:dialog|frame) entitled: (.*?); event=", line)
-                if m and m.group(1) not in titles:
-                    titles.append(m.group(1))
-            say(f"no login after {LOGIN_TIMEOUT_S}s; windows seen: {titles}")
-            return False
-        if not ibc.ibc_java_pids() and time.time() - t0.timestamp() > 60:
-            say("the IBC JVM exited")
-            return False
-        time.sleep(5)
-    say("IBC logged in and applied config.ini")
-
-    for _ in range(12):
-        if ibc.api_port_open():
-            break
-        if ibc.command_server_up():
-            say(f"ENABLEAPI -> {ibc.send_ibc_command('ENABLEAPI')!r}")
-        time.sleep(5)
-    else:
-        say(f"API port {ibc.API_PORT} never opened")
-        return False
-
-    accounts, netliq, n_pos, n_orders = ibc.api_account_summary()
-    say(f"API OK: accounts {accounts}, NetLiquidation {netliq}, {n_pos} positions, {n_orders} open orders")
-    return True
+    say(f"launched TWS {ibc.configured_major()} on {ibc.java_runtime()}")
+    wait_login(t0)
 
 
-def restart(fresh_settings: bool, allow_fresh_fallback: bool):
-    ibc.stop_tws(log=say)
-    if fresh_settings:
-        move_settings_aside()
-    if bring_up():
+def enable_api_once():
+    """After an upgrade or fresh settings, TWS starts with the API off; switch it on through IBC."""
+    if wait_api(10):
         return
-    if fresh_settings or not allow_fresh_fallback:
-        fail("TWS did not come up")
-    say("retrying with fresh settings")
+    say("API is off (expected on the first start of a new version or fresh settings): ENABLEAPI")
+    say(f"ENABLEAPI -> {ibc.send_ibc_command('ENABLEAPI')!r}")
+    if not wait_api(10) and ibc.accept_api_upgrade_notice():
+        say("closed TWS's 'API Security Settings Updated' notice; ENABLEAPI again")
+        say(f"ENABLEAPI -> {ibc.send_ibc_command('ENABLEAPI')!r}")
+    if not wait_api(10):
+        fail("the API did not open after ENABLEAPI")
+
+
+def verify_persistent():
+    """Clean stop (TWS writes tws.xml), relaunch, and require the API to come up on its own."""
     ibc.stop_tws(log=say)
-    move_settings_aside()
-    if not bring_up():
-        fail("TWS did not come up with fresh settings either")
+    launch()
+    if not wait_api():
+        fail(f"after a clean restart the API stayed off for {API_WAIT_S}s: TWS isn't keeping its settings")
+    accounts, netliq, n_pos, n_orders = ibc.api_account_summary()
+    say(f"API OK on its own: accounts {accounts}, NetLiquidation {netliq}, {n_pos} positions, {n_orders} open orders")
 
 
 # ---------------------------------------------------------------- commands
@@ -267,6 +281,11 @@ def cmd_check(_):
     major = ibc.configured_major()
     print(f"IBC config ({ibc.IBC_INI}): {'OK' if not problems else problems}")
     print(f"twsstart.sh TWS_MAJOR_VRSN: {major}; install: {(ibc.JTS_DIR / str(major)).resolve()}")
+    print(f"Java: {ibc.java_runtime(major)}")
+    for d in settings_dirs():
+        xml = d / "tws.xml"
+        when = datetime.fromtimestamp(xml.stat().st_mtime).strftime("%Y-%m-%d %H:%M") if xml.exists() else "MISSING"
+        print(f"settings {d.name}: tws.xml {when}")
     installs = sorted(p.name for p in ibc.JTS_DIR.iterdir() if re.fullmatch(r"\d{4}", p.name))
     print(f"installed majors under ~/Jts: {installs}")
     print(f"IBC java pids: {ibc.ibc_java_pids()}; wrappers: {ibc.ibc_wrapper_pids()}")
@@ -284,12 +303,14 @@ def cmd_upgrade(args):
     guard(args.force)
     preflight()
     old = ibc.configured_major()
-    major = install(Path(args.installer) if args.installer else None)
+    major = install(args.channel, Path(args.installer) if args.installer else None, args.java)
     set_keepalive(False)
     backup_settings(old)
     ibc.stop_tws(log=say)
     set_major(major)
-    restart(args.fresh_settings, allow_fresh_fallback=True)
+    launch()
+    enable_api_once()
+    verify_persistent()
     set_keepalive(True)
     say(f"done: TWS {old} -> {major}. Rollback: python -m processmanager.tws_upgrade rollback {old}")
 
@@ -298,9 +319,19 @@ def cmd_restart(args):
     guard(args.force)
     preflight()
     set_keepalive(False)
+    ibc.stop_tws(log=say)
     if args.fresh_settings:
         backup_settings(ibc.configured_major())
-    restart(args.fresh_settings, allow_fresh_fallback=False)
+        move_settings_aside()
+        launch()
+        enable_api_once()
+        verify_persistent()
+    else:
+        launch()
+        if not wait_api():
+            fail(f"the API stayed off for {API_WAIT_S}s after login")
+        accounts, netliq, n_pos, n_orders = ibc.api_account_summary()
+        say(f"API OK: accounts {accounts}, NetLiquidation {netliq}, {n_pos} positions, {n_orders} open orders")
     set_keepalive(True)
 
 
@@ -310,23 +341,27 @@ def cmd_rollback(args):
     set_keepalive(False)
     ibc.stop_tws(log=say)
     set_major(args.major)
-    say("note: IB refuses majors it no longer supports, and the newer TWS may have rewritten settings")
-    restart(fresh_settings=False, allow_fresh_fallback=False)
+    say("note: IB refuses majors it no longer supports at login")
+    launch()
+    enable_api_once()
+    verify_persistent()
     set_keepalive(True)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check", help="report config, processes, API and keep-alive; exit 1 if unhealthy")
-    up = sub.add_parser("upgrade", help="install IB's latest TWS and switch to it")
+    sub.add_parser("check", help="report config, Java, settings, processes, API and keep-alive; exit 1 if unhealthy")
+    up = sub.add_parser("upgrade", help="install IB's current TWS and switch to it")
+    up.add_argument("--channel", choices=["stable", "latest"], default="stable",
+                    help="IB release channel (default stable; latest is IB's beta-like track)")
     up.add_argument("--installer", help="use this installer instead of downloading")
-    rs = sub.add_parser("restart", help="stop and relaunch TWS, then enable and verify the API")
+    up.add_argument("--java", help="Java home to run TWS on (default: the current install's)")
+    rs = sub.add_parser("restart", help="clean stop and relaunch TWS, then verify the API")
+    rs.add_argument("--fresh-settings", action="store_true",
+                    help="move tws.xml/tws.*.xml aside first (TWS then starts on defaults; API re-enabled)")
     rb = sub.add_parser("rollback", help="switch twsstart.sh back to an installed major")
     rb.add_argument("major")
-    for sp in (up, rs):
-        sp.add_argument("--fresh-settings", action="store_true",
-                        help="move tws.xml/tws.*.xml aside before launching")
     for sp in (up, rs, rb):
         sp.add_argument("--force", action="store_true", help="run during the live session")
     args = p.parse_args()
