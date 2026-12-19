@@ -11,14 +11,14 @@ class TWS_Program(BaseProgram):
     """
     Keeps TWS (run by IBC) up with its API reachable.
 
-    - start()/stop() stop the IBC JVM as well as its wrappers; twsstart.sh refuses to start while one
-      is alive.
+    - start()/stop() stop TWS with IBC's STOP (a clean exit, which is when TWS writes tws.xml) and
+      only then signal what is left; twsstart.sh refuses to start while an IBC JVM is alive.
     - While IBC is running, a failed API check within `tws_startup_grace_s` of our launch, or of the
       start of the outage (TWS's own nightly restart), is reported as STARTING, not RESTART: login
       and IBC's configuration take 1-3 minutes, and restarting inside that window kills TWS before
       it comes up.
-    - When TWS is up but the API is off, the monitor asks IBC to ENABLEAPI before restarting
-      anything; fresh TWS settings start with the socket API disabled.
+    - The API setting lives in tws.xml and persists; if it is ever off, that is a fault to restart
+      and alert on, not something to switch back on quietly.
     """
 
     def __init__(self, schedule, config: Config):
@@ -102,26 +102,6 @@ class TWS_Program(BaseProgram):
         recent_launch = self.launched_at is not None and now - self.launched_at < self.startup_grace_s
         return recent_launch or now - self.down_since < self.startup_grace_s
 
-    def _try_enable_api(self):
-        """TWS is up but the API isn't: ask IBC to enable it, then check again."""
-        if ibc.api_port_open() or not ibc.command_server_up():
-            return False
-        try:
-            reply = ibc.send_ibc_command("ENABLEAPI")
-        except OSError as e:
-            self.job_logger.warning(f"IBC ENABLEAPI failed: {e}")
-            return False
-        self.job_logger.warning(f"TWS API was off; sent IBC ENABLEAPI, reply: {reply!r}")
-        if not reply.upper().startswith("OK"):
-            return False
-        time.sleep(5)
-        try:
-            self._check_api()
-            return True
-        except Exception as e:
-            self.job_logger.error(f"API still unreachable after ENABLEAPI: {e}")
-            return False
-
     def custom_monitor(self):
         if not check_ib_valid_time():
             self.job_logger.debug("Outside IB operating hours, stopping process.")
@@ -130,9 +110,7 @@ class TWS_Program(BaseProgram):
         try:
             self._check_api()
         except Exception as e:
-            if self._try_enable_api():
-                pass
-            elif self._in_startup_grace():
+            if self._in_startup_grace():
                 self.job_logger.info(f"TWS API not up yet, within the {self.startup_grace_s}s startup grace: {e}")
                 return "STARTING"
             else:

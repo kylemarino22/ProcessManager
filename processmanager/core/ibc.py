@@ -3,9 +3,20 @@
 Helpers for the TWS instance that IBC runs on this host: find and stop its processes, launch it,
 send IBC command-server commands and check the API.
 
-Every setting the live engine depends on is applied by IBC at each start from /opt/ibc/config.ini,
-except "Enable ActiveX and Socket Clients", which has no ini key and is set with the command
-server's ENABLEAPI. REQUIRED_IBC_SETTINGS lists them; check_ibc_config() reports any that differ.
+TWS keeps its settings in ~/Jts/<user dir>/tws.xml, which it writes only on a clean exit (IBC's
+STOP command, or its own nightly auto-restart); periodic saves go to tws.tmp.xml. stop_tws() therefore
+asks IBC to STOP before it signals anything.
+
+IBC also applies the settings the live engine depends on at each start from /opt/ibc/config.ini
+(REQUIRED_IBC_SETTINGS; check_ibc_config() reports any that differ), so they survive a settings
+reset. "Enable ActiveX and Socket Clients" has no ini key: it lives in tws.xml. A TWS upgrade turns it
+off once ("API Security Settings Updated"), and it is turned back on with the command server's
+ENABLEAPI.
+
+Java: TWS 10.50 and 10.54 bundle Java 25, and under it TWS can't read tws.xml on lightning, even one it
+just wrote ("We are having trouble loading your settings ... File does not exist .../tws.xml"), so
+every start comes up on defaults with the API off. The Zulu 17 runtime IB shipped with 10.44 reads
+them; each install's .install4j/pref_jre.cfg names the runtime IBC uses (java_runtime()).
 """
 import os
 import re
@@ -37,8 +48,6 @@ REQUIRED_IBC_SETTINGS = {
     "BypassRedirectOrderWarning": "yes",
     "BypassNoOverfillProtectionPrecaution": "yes",
     "AutoRestartTime": None,
-    # TWS only writes its settings at a clean exit; a killed TWS loses an ENABLEAPI made since.
-    "SaveTwsSettingsAt": None,
 }
 
 # The IBC JVM's command line names this main class; nothing else on the host does.
@@ -74,6 +83,13 @@ def configured_major(path=TWS_START):
     """TWS_MAJOR_VRSN from twsstart.sh, e.g. '1054'."""
     m = re.search(r"^TWS_MAJOR_VRSN=(\d+)", Path(path).read_text(), re.M)
     return m.group(1) if m else None
+
+
+def java_runtime(major=None):
+    """The Java home IBC uses for a TWS install (its .install4j/pref_jre.cfg), or None."""
+    major = major or configured_major()
+    cfg = JTS_DIR / str(major) / ".install4j" / "pref_jre.cfg"
+    return cfg.read_text().strip() if cfg.exists() else None
 
 
 def _pids_by(match):
@@ -118,13 +134,23 @@ def _alive(pid):
 
 def stop_tws(timeout_s=20, log=print):
     """
-    Stop TWS: SIGTERM the IBC JVM so TWS can save its settings, then the wrappers; SIGKILL whatever is
-    left after timeout_s. twsstart.sh refuses to start while an IBC JVM is alive, so this must leave none.
+    Stop TWS. First IBC's STOP, a clean exit that writes tws.xml; then, for whatever is still alive
+    (TWS hung, or IBC not answering), SIGTERM the IBC JVM and its wrappers and SIGKILL what is left.
+    twsstart.sh refuses to start while an IBC JVM is alive, so this must leave none.
     """
     java = ibc_java_pids()
+    if java and command_server_up():
+        try:
+            log(f"IBC STOP -> {send_ibc_command('STOP')!r}")
+            java = _wait_gone(java, 60)
+        except OSError as e:
+            log(f"IBC STOP failed: {e}")
     for pid in java:
-        log(f"SIGTERM IBC java {pid}")
-        os.kill(pid, signal.SIGTERM)
+        log(f"SIGTERM IBC java {pid} (settings since the last clean exit are lost)")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     left = _wait_gone(java, timeout_s)
     for pid in ibc_wrapper_pids():
         log(f"SIGTERM IBC wrapper {pid}")
@@ -214,6 +240,32 @@ def send_ibc_command(command, timeout_s=15):
 def enable_api():
     """Tick 'Enable ActiveX and Socket Clients' through IBC. True when IBC reports success."""
     return send_ibc_command("ENABLEAPI").upper().startswith("OK")
+
+
+def window_titles(display=":1"):
+    out = subprocess.run(["wmctrl", "-l"], stdout=subprocess.PIPE, text=True, env={**os.environ, "DISPLAY": display})
+    return [line.split(None, 3)[3] for line in out.stdout.splitlines() if len(line.split(None, 3)) == 4]
+
+
+def accept_api_upgrade_notice(display=":1"):
+    """
+    Close TWS's one-time "API Security Settings Updated" notice (shown after an upgrade disables the
+    API) by pressing Enter on it; OK has the focus. IBC doesn't handle this dialog. Returns True if a
+    notice window was found.
+    """
+    titles = [t for t in window_titles(display) if re.fullmatch(r"\S+ IBKR Trader Workstation \(.*\)", t)]
+    if not titles:
+        return False
+    env = {**os.environ, "DISPLAY": display}
+    subprocess.run(["wmctrl", "-a", titles[0]], env=env)
+    time.sleep(1)
+    # python3-xlib is installed for the system python, not miniconda's.
+    subprocess.run(["/usr/bin/python3", "-c",
+                    "from Xlib import X, XK, display\nfrom Xlib.ext import xtest\n"
+                    "d=display.Display(); k=d.keysym_to_keycode(XK.string_to_keysym('Return'))\n"
+                    "xtest.fake_input(d,X.KeyPress,k); xtest.fake_input(d,X.KeyRelease,k); d.sync()"],
+                   env=env, check=True)
+    return True
 
 
 def api_port_open(timeout_s=2):
